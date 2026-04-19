@@ -1,8 +1,61 @@
-#!/bin/bash
+#!/usr/bin/env bash
+
+require_command() {
+    local cmd="$1"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "Error: required command '$cmd' not found in PATH" >&2
+        return 1
+    fi
+}
+
+yq_stream_to_json() {
+    # Support both kislyuk yq (jq-wrapper) and mikefarah yq.
+    if yq --version 2>/dev/null | grep -qi 'mikefarah'; then
+        yq -o=json '.'
+    else
+        yq '.'
+    fi
+}
+
+yq_file_to_json() {
+    local file="$1"
+
+    if yq --version 2>/dev/null | grep -qi 'mikefarah'; then
+        yq -o=json '.' "$file"
+    else
+        yq '.' "$file"
+    fi
+}
+
+format_timestamp_from_epoch() {
+    local epoch="$1"
+
+    # BSD date (macOS) supports epoch formatting via -r, GNU date uses -d @epoch.
+    if date -r "$epoch" +"%Y%m%d_%H%M%S" >/dev/null 2>&1; then
+        date -r "$epoch" +"%Y%m%d_%H%M%S"
+    else
+        date -d "@${epoch}" +"%Y%m%d_%H%M%S"
+    fi
+}
+
+sha256_files() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$@"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$@"
+    else
+        echo "Error: neither sha256sum nor shasum is available" >&2
+        return 1
+    fi
+}
 
 main() {
     # Set shell options
-    set -eu
+    set -euo pipefail
+
+    require_command git
+    require_command jq
+    require_command yq
 
     # Get build args
     TEMPLATE=$1
@@ -11,14 +64,14 @@ main() {
 
     # Define build vars
     START_EPOCH=$(date +%s)
-    TIMESTAMP=$(date -d @${START_EPOCH} +"%Y%m%d_%H%M%S")
+    TIMESTAMP=$(format_timestamp_from_epoch "$START_EPOCH")
     # One idea for build tag is epoch in hex, but not sure yet if it is
     # just unnecessary mental acrobatics.
     #
     # BUILD_TAG=$(printf "%x" ${START_EPOCH})
     #
     BUILD_TAG=$TIMESTAMP
-    NAME=$(scripts/render-recipe $BUILD_TAG $TEMPLATE $VARS | yq . | jq -r '.name')
+    NAME=$(scripts/render-recipe $BUILD_TAG $TEMPLATE $VARS | yq_stream_to_json | jq -r '.name')
 
     # Define build paths
     build_dir="builds/$NAME-${TIMESTAMP}"
@@ -40,25 +93,31 @@ main() {
     scripts/render-recipe $BUILD_TAG $TEMPLATE $VARS $README_J2 > $recipe_file
 
     echo "$(date +'%Y%m%d %H:%M:%S') sha256 sums for the template, vars and final recipe are:" | tee -a $build_log
-    sha256sum $TEMPLATE $VARS $recipe_file | sed -e 's/^/    /' | tee -a $build_log
+    sha256_files "$TEMPLATE" "$VARS" "$recipe_file" | sed -e 's/^/    /' | tee -a $build_log
 
     # Save files from the recipe files section to the build directory
-    files="$(yq . $recipe_file | jq -c -r '.files // [] |.[].name')"
+    files="$(yq_file_to_json "$recipe_file" | jq -c -r '.files // [] |.[].name')"
     if [ -n "$files" ]; then
         echo "$(date +'%Y%m%d %H:%M:%S') Saving files from the recipe:" | tee -a $build_log
 
         for f in $files; do
             file="${build_dir}/$(basename $f)" # strip directory paths for now
-            yq . $recipe_file | jq -r --arg name "$f" '.files[] | select(.name == $name).content' > "${file}"
-            sha256sum $file | sed -e 's/^/    /' | tee -a $build_log
+            yq_file_to_json "$recipe_file" | jq -r --arg name "$f" '.files[] | select(.name == $name).content' > "${file}"
+            sha256_files "$file" | sed -e 's/^/    /' | tee -a $build_log
         done
     fi
 
     echo "$(date +'%Y%m%d %H:%M:%S') starting container image builds" | tee -a $build_log
 
-    while IFS= read -r line; do
-        printf '%s [BUILD] %s\n' "$(date +'%Y%m%d %H:%M:%S')" "$line"
-    done < <(scripts/build-images build "$recipe_file" "$build_dir" 2>&1) | tee -a $build_log
+    scripts/build-images build "$recipe_file" "$build_dir" 2>&1 |
+        while IFS= read -r line; do
+            printf '%s [BUILD] %s\n' "$(date +'%Y%m%d %H:%M:%S')" "$line"
+        done | tee -a $build_log
+    build_images_status=${PIPESTATUS[0]}
+    if [ "$build_images_status" -ne 0 ]; then
+        echo "$(date +'%Y%m%d %H:%M:%S') container image builds failed with exit code $build_images_status" | tee -a $build_log
+        exit "$build_images_status"
+    fi
 
     echo "$(date +'%Y%m%d %H:%M:%S') container image builds completed" | tee -a $build_log
 }

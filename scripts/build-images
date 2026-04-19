@@ -1,4 +1,34 @@
-#!/bin/bash
+#!/usr/bin/env bash
+
+yq_file_to_json() {
+    local file="$1"
+
+    # Support both kislyuk yq (jq-wrapper) and mikefarah yq.
+    if yq --version 2>/dev/null | grep -qi 'mikefarah'; then
+        yq -o=json '.' "$file"
+    else
+        yq '.' "$file"
+    fi
+}
+
+sha256_files() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$@"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$@"
+    else
+        fail "Neither sha256sum nor shasum is available"
+    fi
+}
+
+podman_build_supports_flag() {
+    local flag="$1"
+    podman build --help 2>/dev/null | grep -q -- "$flag"
+}
+
+detect_podman_host_arch() {
+    podman info 2>/dev/null | awk '/^[[:space:]]*arch:/{print $2; exit}'
+}
 
 log() {
     # Write command to log file. If no args are entered, open an input stream.
@@ -54,11 +84,11 @@ get_latest_image_by_lineage() {
     #
     local IMAGE_NAME=$1
     local IMAGE_LINEAGE=$2
-    local TAG_PATTERN=":[0-9]{8}_[0-9]{6}$"
+        local TAG_PATTERN=":(?<tag>[0-9]{8}_[0-9]{6})$"
     local JQ_COMMAND='
         [.[]
           | select(
-              (.Names[]? | test("/"+$name+$pattern))
+                            (.Names[]? | test("(^|.*/)"+$name+$pattern))
               and
               (.Labels["cf_lineage"] == $lineage)
             )
@@ -66,14 +96,15 @@ get_latest_image_by_lineage() {
         | (max_by(.Created)?
            | .Names // []
            | sort
-           | map(select(test($pattern)))
+                     | map(select(test($pattern)) | capture($pattern).tag)
            | last // empty)
     '
 
-    podman images --format json | jq -r --arg name "$IMAGE_NAME" --arg lineage "$IMAGE_LINEAGE" --arg pattern "$TAG_PATTERN" "$JQ_COMMAND"
+    local latest_tag=""
+    latest_tag=$(podman images --format json | jq -r --arg name "$IMAGE_NAME" --arg lineage "$IMAGE_LINEAGE" --arg pattern "$TAG_PATTERN" "$JQ_COMMAND")
 
-    if [[ -n "$LATEST_TAG" ]]; then
-        echo "${IMAGE_NAME}:${LATEST_TAG}"
+    if [[ -n "$latest_tag" ]]; then
+        echo "${IMAGE_NAME}:${latest_tag}"
     fi
 }
 
@@ -112,20 +143,26 @@ export_image() {
     local DEF_FILE="${BUILD_DIR}/${EXPORT_IMAGE_NAME}-${IMAGE_TAG}.def"
     local SIF_FILE="${BUILD_DIR}/${EXPORT_IMAGE_NAME}-${IMAGE_TAG}.sif"
 
-    local OCI_COMMAND="podman image save --format oci-archive ${IMAGE_NAME}:${IMAGE_TAG} -o $OCI_FILE"
+    local OCI_COMMAND=(podman image save --format oci-archive "${IMAGE_NAME}:${IMAGE_TAG}" -o "$OCI_FILE")
 
     printf 'Bootstrap: oci-archive\nFrom: %s\n%s\n' "${OCI_FILE}" "${EXPORT_SIF_DEF}" > "$DEF_FILE"
 
-    local SIF_COMMAND="singularity build ${SIF_FILE} ${DEF_FILE}"
+    local SIF_COMMAND=(singularity build "${SIF_FILE}" "${DEF_FILE}")
 
-    log "*** Exporting image with command $OCI_COMMAND"
-    ${OCI_COMMAND[@]} 2>&1 | sed -e 's/^/    /' | log
+    log "*** Exporting image with command ${OCI_COMMAND[*]}"
+    if ! "${OCI_COMMAND[@]}" 2>&1 | sed -e 's/^/    /' | log; then
+        fail "Exporting OCI archive for ${IMAGE_NAME}:${IMAGE_TAG} failed."
+    fi
 
-    log "*** Creating sif file with command $SIF_COMMAND"
-    ${SIF_COMMAND[@]} 2>&1 | sed -e 's/^/    /' | log
+    log "*** Creating sif file with command ${SIF_COMMAND[*]}"
+    if ! "${SIF_COMMAND[@]}" 2>&1 | sed -e 's/^/    /' | log; then
+        fail "Creating SIF image for ${IMAGE_NAME}:${IMAGE_TAG} failed."
+    fi
 
     log "*** Image checksums:"
-    sha256sum "$OCI_FILE" "$SIF_FILE" | sed -e 's/^/    /' | log
+    if ! sha256_files "$OCI_FILE" "$SIF_FILE" | sed -e 's/^/    /' | log; then
+        fail "Calculating checksums for exported artifacts failed."
+    fi
 }
 
 
@@ -179,7 +216,8 @@ parse_step() {
         # Deleting everything after the last comma gives us the parent cf_lineage.
         STEP_DATA["CF_PARENT"]=$(sed 's/,[^,]*$//' <<< "${STEP_DATA['CF_LINEAGE']}")
 
-        local EXISTING_PARENT="$(get_latest_image_by_lineage ${STEP_DATA["IMAGE_NAME"]} ${STEP_DATA['CF_PARENT']})"
+        local parent_image_name="$(get_image_name "${STEP_DATA['BASE_IMAGE']}")"
+        local EXISTING_PARENT="$(get_latest_image_by_lineage "$parent_image_name" ${STEP_DATA['CF_PARENT']})"
 
         if [[ -n "$EXISTING_PARENT" ]]; then
             # We may or may not be using this exact image. To be sure, we would need to peek at the previous steps.
@@ -192,7 +230,15 @@ parse_step() {
         fi
 
         local CF_HEADER="# Start of dynamically injected content"
-        local CF_EXTRA="ARG BASE_IMAGE_TAG=${STEP_DATA["BASE_IMAGE_TAG"]}"
+        local local_base_image="$parent_image_name"
+        if [[ "$local_base_image" != */* ]]; then
+            local_base_image="localhost/$local_base_image"
+        fi
+
+        STEP_DATA["BASE_IMAGE"]="$local_base_image"
+
+        local CF_EXTRA
+        CF_EXTRA=$(printf "ARG BASE_IMAGE=%s\nARG BASE_IMAGE_TAG=%s" "$local_base_image" "${STEP_DATA["BASE_IMAGE_TAG"]}")
         local CF_FOOTER="# End of dynamically injected content"
         local CF_TEXT=$(jq -r '.cf_text' <<< "$STEP_JSON")
 
@@ -217,9 +263,17 @@ parse_step() {
         STEP_DATA["SKIP_BUILD"]="false"
     fi
 
-    local BUILD_COMMAND=(
-        podman build -f "$BUILD_DIR/${STEP_DATA['CF_NAME']}"
-        --cgroup-manager cgroupfs
+    local BUILD_COMMAND=(podman build -f "$BUILD_DIR/${STEP_DATA['CF_NAME']}")
+
+    if [[ -n "${BUILD_PLATFORM:-}" ]]; then
+        BUILD_COMMAND+=(--platform "$BUILD_PLATFORM")
+    fi
+
+    if podman_build_supports_flag '--cgroup-manager'; then
+        BUILD_COMMAND+=(--cgroup-manager cgroupfs)
+    fi
+
+    BUILD_COMMAND+=(
         --label cf_lineage="${STEP_DATA['CF_LINEAGE']}"
         -t "${STEP_DATA['IMAGE_NAME']}:${STEP_DATA['IMAGE_TAG']}"
         -t "${STEP_DATA['IMAGE_NAME']}:latest"
@@ -242,8 +296,12 @@ build_image() {
 
     if [[ ${STEP['SKIP_BUILD']} == "true" ]]; then
         log "Skipping build for ${STEP['IMAGE_NAME']}. Using existing image ${STEP['EXISTING_IMAGE']}:"
-        podman image inspect ${STEP['EXISTING_IMAGE']} | log
-        return
+        if podman image inspect "${STEP['EXISTING_IMAGE']}" | log; then
+            return
+        fi
+
+        log "Existing image ${STEP['EXISTING_IMAGE']} could not be inspected, rebuilding instead."
+        STEP['SKIP_BUILD']="false"
     fi
 
     if [[ -z "${STEP['BASE_IMAGE_TAG']}" ]]; then
@@ -255,19 +313,17 @@ build_image() {
     echo "${STEP['CF_CONTENT']}" > "${BUILD_DIR}/${STEP['CF_NAME']}"
 
     log "*** Building image ${STEP['IMAGE_NAME']}:${STEP['IMAGE_TAG']} started"
-    log "*** Containerfile sha256 sum $(sha256sum "${BUILD_DIR}/${STEP['CF_NAME']}")"
+    log "*** Containerfile sha256 sum $(sha256_files "${BUILD_DIR}/${STEP['CF_NAME']}")"
     log "*** Base image: ${STEP['BASE_IMAGE']}:${STEP['BASE_IMAGE_TAG']}"
     log "*** Running build command: ${STEP['BUILD_COMMAND']}"
 
-    eval "${STEP['BUILD_COMMAND']}" 2>&1 | log
-
-    if [[ $? != 0 ]]; then
+    if ! eval "${STEP['BUILD_COMMAND']}" 2>&1 | log; then
         fail "Build of ${STEP['IMAGE_NAME']}:${STEP['IMAGE_TAG']} seems to have failed."
     fi
 
-    image_id=$(podman image inspect "${STEP['IMAGE_NAME']}:${STEP['IMAGE_TAG']}" | jq -r 'first|.Id')
+    image_id=$(podman image inspect --format '{{.Id}}' "${STEP['IMAGE_NAME']}:${STEP['IMAGE_TAG']}" 2>/dev/null || true)
 
-    if [[ $? != 0 ]] || [[ -z "$image_id" ]]; then
+    if [[ -z "$image_id" ]]; then
         fail "Building image ${STEP['IMAGE_NAME']}:${STEP['IMAGE_TAG']} failed. Could not detemine id for the produced image."
     fi
 
@@ -286,23 +342,23 @@ build_image() {
 build_images() {
     # Execute all build steps from a recipe
     #
-    echo "Building images from recipe $(yq . $RECIPE_FILE | jq -r '.name') at $RECIPE_FILE"
+    echo "Building images from recipe $(yq_file_to_json "$RECIPE_FILE" | jq -r '.name') at $RECIPE_FILE"
 
-    BUILD_TAG=$(yq . $RECIPE_FILE | jq -r '.tag')
+    BUILD_TAG=$(yq_file_to_json "$RECIPE_FILE" | jq -r '.tag')
 
-    yq -c . $RECIPE_FILE | jq -c '.steps.[]' | while IFS= read -r step; do
+    yq_file_to_json "$RECIPE_FILE" | jq -c '.steps.[]' | while IFS= read -r step; do
         build_image "${step}"
     done
 }
 
 dump_recipe() {
 
-    BUILD_TAG=$(yq . $RECIPE_FILE | jq -r '.tag')
+    BUILD_TAG=$(yq_file_to_json "$RECIPE_FILE" | jq -r '.tag')
 
     # Print internal representation of each step of a recipe
-    echo -e "Recipe $(yq . $RECIPE_FILE | jq -r '.name') from file $RECIPE_FILE:\n"
+    echo -e "Recipe $(yq_file_to_json "$RECIPE_FILE" | jq -r '.name') from file $RECIPE_FILE:\n"
 
-    yq -c . $RECIPE_FILE | jq -c '.steps.[]' | while IFS= read -r step_json; do
+    yq_file_to_json "$RECIPE_FILE" | jq -c '.steps.[]' | while IFS= read -r step_json; do
         declare -A step_data
         declare -p step_json
         parse_step "$step_json" step_data
@@ -322,10 +378,10 @@ dump_recipe() {
 
 show_commands() {
 
-    BUILD_TAG=$(yq . $RECIPE_FILE | jq -r '.tag')
+    BUILD_TAG=$(yq_file_to_json "$RECIPE_FILE" | jq -r '.tag')
 
     # Perform a dry run based on generated recipe
-    yq -c . $RECIPE_FILE | jq -c '.steps.[]' | while IFS= read -r step_json; do
+    yq_file_to_json "$RECIPE_FILE" | jq -c '.steps.[]' | while IFS= read -r step_json; do
         declare -A step_data
         parse_step "$step_json" step_data
         echo "${step_data['IMAGE_NAME']}:${step_data['IMAGE_TAG']}: ${step_data['BUILD_COMMAND']}"
@@ -335,7 +391,7 @@ show_commands() {
 
 main() {
     # Set shell options
-    set -e  # Exit on non-zero exit status
+    set -eo pipefail  # Exit on errors and fail pipelines on first failing command
     #set -x  # Print executed commands
 
     # Ensure availability of required shell features
@@ -359,6 +415,16 @@ main() {
     if [ ! -f "$RECIPE_FILE" ]; then
         echo "Error: Recipe file '$RECIPE_FILE' not found or not a file."
         usage
+    fi
+
+    # Allow explicit platform override; default to amd64 on arm64 Podman hosts.
+    BUILD_PLATFORM="${LAIFS_CONTAINER_RECIPES_PLATFORM:-}"
+    if [[ -z "$BUILD_PLATFORM" ]]; then
+        host_arch=$(detect_podman_host_arch || true)
+        if [[ "$host_arch" == "arm64" || "$host_arch" == "aarch64" ]]; then
+            BUILD_PLATFORM="linux/amd64"
+            echo "Info: detected Podman host architecture '$host_arch', defaulting build platform to $BUILD_PLATFORM" >&2
+        fi
     fi
 
     # Ensure build directory exists, if provided

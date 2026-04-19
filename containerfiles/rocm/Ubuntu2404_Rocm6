@@ -19,14 +19,43 @@ RUN set -ue; \
   # Enable man pages with unminimize and install additional locales
   #
   export DEBIAN_FRONTEND=noninteractive; \
-  apt-get update; \
-  yes | unminimize; \
-  apt-get -y --no-install-recommends install man locales; \
+  apt_retry() { \
+    _attempt=1; \
+    _max_attempts="${APT_RETRY_ATTEMPTS:-6}"; \
+    while true; do \
+      "$@" && break; \
+      _exit_code="$?"; \
+      if [ "$_attempt" -ge "$_max_attempts" ]; then \
+        return "$_exit_code"; \
+      fi; \
+      _sleep_for=$((_attempt * 10)); \
+      if [ "$_sleep_for" -gt 60 ]; then _sleep_for=60; fi; \
+      echo "apt command failed (attempt ${_attempt}/${_max_attempts}), retrying in ${_sleep_for}s: $*" >&2; \
+      sleep "$_sleep_for"; \
+      _attempt=$((_attempt + 1)); \
+    done; \
+  }; \
+  printf 'Acquire::Retries "6";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\nAcquire::ForceIPv4 "true";\n' > /etc/apt/apt.conf.d/80-network-retries; \
+  printf 'Acquire::https::Verify-Peer "false";\nAcquire::https::Verify-Host "false";\n' > /etc/apt/apt.conf.d/81-bootstrap-insecure-https; \
+  if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+    sed -Ei 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources; \
+  fi; \
+  if [ -f /etc/apt/sources.list ]; then \
+    sed -Ei 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|https://security.ubuntu.com/ubuntu|g' /etc/apt/sources.list; \
+  fi; \
+  apt_retry apt-get update; \
+  apt_retry apt-get -y --no-install-recommends install ca-certificates; \
+  rm -f /etc/apt/apt.conf.d/81-bootstrap-insecure-https; \
+  apt_retry apt-get update; \
+  apt_retry apt-get install -y --no-install-recommends curl gnupg; \
+  if ! yes | unminimize; then \
+    echo "Warning: unminimize failed, continuing with package installation" >&2; \
+  fi; \
+  apt_retry apt-get update; \
+  apt_retry apt-get -y --no-install-recommends install man-db locales; \
   locale-gen ${EXTRA_LOCALES}; \
   #
   # Add ROCm repository
-  #
-  apt-get install -y --no-install-recommends ca-certificates curl gnupg; \
   #
   printf "Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 800\n" > /etc/apt/preferences.d/rocm-pin-prio-800; \
   #
@@ -37,16 +66,16 @@ RUN set -ue; \
   #
   # Install ROCm packages
   #
-  apt-get update; \
-  apt-get install -y --no-install-recommends build-essential cmake kmod libelf1 libnuma-dev pkgconf zstd; \
-  apt-get install -y --no-install-recommends amdgpu-dkms rocm-dev rocm-libs; \
+  apt_retry apt-get update; \
+  apt_retry apt-get install -y --no-install-recommends build-essential cmake kmod libelf1 libnuma-dev pkgconf zstd; \
+  apt_retry apt-get install -y --no-install-recommends amdgpu-dkms rocm-dev rocm-libs; \
   #
   echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm-30.conf; \
   ldconfig; \
   #
   # Install extra packages
   #
-  apt-get -y --no-install-recommends install ${EXTRA_PACKAGES}; \
+  apt_retry apt-get -y --no-install-recommends install ${EXTRA_PACKAGES}; \
   apt-get clean ;\
   rm -rf /var/lib/apt/lists/*; \
   #
@@ -67,7 +96,14 @@ RUN set -ue; \
   ROCM_LIBPATCH_VERSION="$(dpkg-query -W -f='${Version}\n' rocm-dev | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+\.([0-9]+)-.*$/\1/')" \
   CPACK_DEBIAN_PACKAGE_RELEASE="$(dpkg-query -W -f='${Version}\n' rocm-dev | sed -E 's/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-(.*)$/\1/')" \
   cmake -DCPACK_GENERATOR=DEB ..; \
-  make -j $(nproc) package; \
+  build_jobs="$(nproc)"; \
+  if [ -r /proc/meminfo ]; then \
+    mem_kb="$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo)"; \
+    mem_jobs="$((mem_kb / 2500000))"; \
+    if [ "$mem_jobs" -lt 1 ]; then mem_jobs=1; fi; \
+    if [ "$build_jobs" -gt "$mem_jobs" ]; then build_jobs="$mem_jobs"; fi; \
+  fi; \
+  make -j "${ROCM_SMI_MAKE_JOBS:-$build_jobs}" package; \
   dpkg -i rocm-smi-lib_*.deb; \
   cd /; \
   rm -rf /tmp/rocm_smi_lib; \

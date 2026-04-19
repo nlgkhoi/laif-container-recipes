@@ -43,21 +43,29 @@ RUN set -ue; \
 
 RUN set -ue; \
     TMPROOT=$(mktemp -d); \
+    DEB_HOST_MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"; \
     git clone "${HWLOC_REPO}" "$TMPROOT/hwloc"; \
     cd  "$TMPROOT/hwloc"; \
     git checkout "hwloc-${HWLOC_VERSION}"; \
     ./autogen.sh; \
-    ./configure --with-rocm=/opt/rocm --with-amdgpu=/opt/amdgpu --prefix=/usr --libdir /usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH) --disable-opencl --disable-gl --enable-plugins=pci; \
-    make -j $(nproc) DESTDIR="$TMPROOT" install; \
+    ./configure --with-rocm=/opt/rocm --with-amdgpu=/opt/amdgpu --prefix=/usr --libdir "/usr/lib/${DEB_HOST_MULTIARCH}" --disable-opencl --disable-gl --enable-plugins=pci; \
+    build_jobs="$(nproc)"; \
+    if [ -r /proc/meminfo ]; then \
+      mem_kb="$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo)"; \
+      mem_jobs="$((mem_kb / 2500000))"; \
+      if [ "$mem_jobs" -lt 1 ]; then mem_jobs=1; fi; \
+      if [ "$build_jobs" -gt "$mem_jobs" ]; then build_jobs="$mem_jobs"; fi; \
+    fi; \
+    make -j "${build_jobs}" DESTDIR="$TMPROOT" install; \
     cd /debs; \
     fpm -s dir -t deb -n libhwloc15 -v "${HWLOC_VERSION}" --description "LUMI-AIF-$(date -u +'%Y%m%d%H%M%S')" --prefix / -C "$TMPROOT" \
-        -x 'usr/include/*' -x 'usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/pkgconfig/*' \
-        -x 'usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/*.la' -x 'usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/hwloc/*' usr; \
+        -x "usr/include/*" -x "usr/lib/${DEB_HOST_MULTIARCH}/pkgconfig/*" \
+        -x "usr/lib/${DEB_HOST_MULTIARCH}/*.la" -x "usr/lib/${DEB_HOST_MULTIARCH}/hwloc/*" usr; \
     fpm -s dir -t deb -n libhwloc-dev -v "${HWLOC_VERSION}" --description "LUMI-AIF-$(date -u +'%Y%m%d%H%M%S')" --prefix / -C "$TMPROOT" \
-         usr/include usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/pkgconfig/hwloc.pc \
-         usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/libhwloc.la; \
+         usr/include "usr/lib/${DEB_HOST_MULTIARCH}/pkgconfig/hwloc.pc" \
+         "usr/lib/${DEB_HOST_MULTIARCH}/libhwloc.la"; \
     fpm -s dir -t deb -n libhwloc-plugins -v "${HWLOC_VERSION}" --description "LUMI-AIF-$(date -u +'%Y%m%d%H%M%S')" \
-        --prefix / -C "$TMPROOT" usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/hwloc; \
+        --prefix / -C "$TMPROOT" "usr/lib/${DEB_HOST_MULTIARCH}/hwloc"; \
     rm -rf "$TMPROOT"; \
     dpkg -i libhwloc*amd64.deb;
 
@@ -75,7 +83,14 @@ RUN set -ue; \
   tar -C "${TMPROOT}/src" -xf "${TMPROOT}/src/${MPICH_TGZ}" --no-same-owner; \
   cd "${TMPROOT}/src/mpich-${MPICH_VERSION}"; \
   ./configure --disable-fortran --enable-fast=O3 --enable-threads=multiple --prefix=/usr --libdir /usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH) --with-device=ch4:ofi --with-hip=/opt/rocm --with-libfabric --with-xpmem=/usr --without-cuda --without-ucx --with-hip-sm=${MPICH_GPU_ARCH}; \
-  make -j $(nproc) DESTDIR="$TMPROOT" install; \
+  build_jobs="$(nproc)"; \
+  if [ -r /proc/meminfo ]; then \
+    mem_kb="$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo)"; \
+    mem_jobs="$((mem_kb / 2500000))"; \
+    if [ "$mem_jobs" -lt 1 ]; then mem_jobs=1; fi; \
+    if [ "$build_jobs" -gt "$mem_jobs" ]; then build_jobs="$mem_jobs"; fi; \
+  fi; \
+  make -j "${build_jobs}" DESTDIR="$TMPROOT" install; \
   cd /debs; \
   fpm -s dir -t deb -n mpich -v "${MPICH_VERSION}" --description "LUMI-AIF-$(date -u +'%Y%m%d%H%M%S')" --prefix / -C "$TMPROOT"  usr/bin usr/etc usr/include usr/lib usr/share; \
   rm -rf "$TMPROOT"; \
@@ -95,7 +110,14 @@ RUN set -ue; \
     tar -C "${TMPROOT}/src" -xf "${TMPROOT}/src/${OSU_TGZ}" --no-same-owner; \
     cd "${TMPROOT}/src/osu-micro-benchmarks-${OSU_VERSION}"; \
     ./configure --prefix=/usr CC=mpicc CXX=mpicxx --enable-rocm --with-rocm=/opt/rocm; \
-    make -j $(nproc) DESTDIR="$TMPROOT" install; \
+    build_jobs="$(nproc)"; \
+    if [ -r /proc/meminfo ]; then \
+      mem_kb="$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo)"; \
+      mem_jobs="$((mem_kb / 2500000))"; \
+      if [ "$mem_jobs" -lt 1 ]; then mem_jobs=1; fi; \
+      if [ "$build_jobs" -gt "$mem_jobs" ]; then build_jobs="$mem_jobs"; fi; \
+    fi; \
+    make -j "${build_jobs}" DESTDIR="$TMPROOT" install; \
     cd /debs; \
     fpm -s dir -t deb -n osu-micro-benchmarks -v "${OSU_VERSION}" --description "LUMI-AIF-$(date -u +'%Y%m%d%H%M%S')" --prefix / -C "$TMPROOT"  usr/libexec; \
     rm -rf "$TMPROOT"; \
@@ -113,7 +135,14 @@ RUN set -ue; \
     git checkout "${AWS_OFI_NCCL_COMMIT}"; \
     ./autogen.sh; \
     ./configure --with-rocm=/opt/rocm --enable-trace --disable-tests --prefix=/usr --libdir /usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH); \
-    make -j $(nproc) DESTDIR="$TMPROOT" install; \
+    build_jobs="$(nproc)"; \
+    if [ -r /proc/meminfo ]; then \
+      mem_kb="$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo)"; \
+      mem_jobs="$((mem_kb / 2500000))"; \
+      if [ "$mem_jobs" -lt 1 ]; then mem_jobs=1; fi; \
+      if [ "$build_jobs" -gt "$mem_jobs" ]; then build_jobs="$mem_jobs"; fi; \
+    fi; \
+    make -j "${build_jobs}" DESTDIR="$TMPROOT" install; \
     cd /debs; \
     fpm -s dir -t deb -n aws-ofi-nccl -v "${AWS_OFI_NCCL_VERSION}" --description "LUMI-AIF-$(date -u +'%Y%m%d%H%M%S')" --prefix / -C "$TMPROOT"  usr/lib; \
     rm -rf "$TMPROOT"; \
@@ -129,7 +158,14 @@ RUN set -ue; \
     git clone "${RCCL_TESTS_REPO}" "$TMPROOT/rccl-tests"; \
     cd  "$TMPROOT/rccl-tests"; \
     git checkout "${RCCL_TESTS_COMMIT}"; \
-    make -j $(nproc) MPI=1 GPU_TARGETS="${RCCL_TESTS_GPU_ARCHS}"; \
+    build_jobs="$(nproc)"; \
+    if [ -r /proc/meminfo ]; then \
+      mem_kb="$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo)"; \
+      mem_jobs="$((mem_kb / 2500000))"; \
+      if [ "$mem_jobs" -lt 1 ]; then mem_jobs=1; fi; \
+      if [ "$build_jobs" -gt "$mem_jobs" ]; then build_jobs="$mem_jobs"; fi; \
+    fi; \
+    make -j "${build_jobs}" MPI=1 GPU_TARGETS="${RCCL_TESTS_GPU_ARCHS}"; \
     install -d "${TMPROOT}/libexec/rccl-tests"; \
     cp build/*_perf "${TMPROOT}/libexec/rccl-tests"; \
     cd /debs; \
